@@ -1,0 +1,921 @@
+import asyncio
+from collections import defaultdict, deque
+import json
+import os
+import re
+import time
+import unicodedata
+import aiohttp
+from aiohttp import web
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+# معرفاتك الأساسية
+BOT_APP_ID = 1469259131864219649
+OWNER_ID = 1463630459673120768
+
+# القيم الافتراضية في حال عدم ضبط متغيرات البيئة في الاستضافة
+DEFAULT_BOT_TOKEN = "MTQ2OTI1OTEzMTg2NDIxOTY0OQ.GQ_yAQ.JJYWqvcN-8P5Vi7T0xRJ-u1SK8KhyK77q6Cuyw"
+DEFAULT_AI_KEY = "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"
+DEFAULT_AI_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_AI_MODEL = "openrouter/free"
+DEFAULT_WEB_PORT = 8081
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+
+def normalize_trigger_text(text: str) -> str:
+    # تفكيك الحروف المزخرفة (مثل 𝑀𝐴𝑌𝑂) إلى حروف أساسية ثم تحويلها إلى أحرف صغيرة
+    normalized = unicodedata.normalize("NFKD", text)
+    ascii_clean = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return ascii_clean.lower()
+
+
+def is_mayo_mention(text: str) -> bool:
+    raw = text.lower()
+    clean = normalize_trigger_text(text)
+    return "مايو" in raw or "mayo" in clean
+
+
+def looks_like_question_or_command(text: str) -> bool:
+    t = text.strip()
+    if len(t) < 2:
+        return False
+    if "?" in t or "؟" in t:
+        return True
+    starters = (
+        "شنو", "ليش", "شلون", "شوكت", "وين", "منو", "هل", "كيف", "لماذا", "متى", "أين",
+        "اشرح", "اكتب", "سوي", "اعمل", "احسب", "ترجم", "لخص", "انطيني", "عطني", "قلي", "گلي",
+        "امسح", "احذف", "اقفل", "افتح", "اطرد", "احظر", "قران", "آية", "اية",
+        "what", "why", "how", "when", "where", "who", "can you", "please", "explain", "write", "make", "delete", "lock", "unlock"
+    )
+    low = t.lower()
+    return any(low.startswith(s) for s in starters)
+
+
+# ==================== 1. أزرار نظام التذاكر ====================
+class ConfirmCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=30)
+
+    @discord.ui.button(label="تأكيد الحذف", style=discord.ButtonStyle.danger, custom_id="ticket:confirm_close")
+    async def confirm_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message("سيتم إغلاق وحذف التذكرة خلال 5 ثوانٍ...")
+        await asyncio.sleep(5)
+        if interaction.channel:
+            await interaction.channel.delete(reason=f"إغلاق التذكرة بواسطة {interaction.user}")
+
+    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.secondary, custom_id="ticket:cancel_close")
+    async def cancel_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="تم إلغاء إغلاق التذكرة.", view=None)
+
+
+class TicketControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="إغلاق التذكرة", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket:close_button")
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "هل أنت متأكد من إغلاق وحذف هذه التذكرة؟",
+            view=ConfirmCloseView(),
+            ephemeral=True,
+        )
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="فتح تذكرة", emoji="🎫", style=discord.ButtonStyle.success, custom_id="ticket:open_button")
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        user = interaction.user
+
+        existing_channel = discord.utils.get(guild.text_channels, topic=f"ticket_owner:{user.id}")
+        if existing_channel:
+            await interaction.response.send_message(f"لديك تذكرة مفتوحة بالفعل: {existing_channel.mention}", ephemeral=True)
+            return
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
+        }
+
+        for role in guild.roles:
+            if role.permissions.manage_channels or role.permissions.administrator:
+                overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+
+        safe_name = "".join(ch for ch in user.name.lower() if ch.isalnum() or ch in ("-", "_")) or str(user.id)
+        ticket_channel = await guild.create_text_channel(
+            name=f"ticket-{safe_name[:20]}",
+            category=interaction.channel.category,
+            topic=f"ticket_owner:{user.id}",
+            overwrites=overwrites,
+            reason=f"فتح تذكرة بواسطة {user}",
+        )
+
+        embed = discord.Embed(
+            title="تذكرة دعم فني",
+            description=(
+                f"أهلاً بك {user.mention}!\n"
+                "اكتب مشكلتك أو طلبك بالتفصيل وسيرد عليك فريق الإدارة قريباً.\n"
+                "عند الانتهاء، اضغط على زر **إغلاق التذكرة** بالأسفل."
+            ),
+            color=discord.Color.green(),
+        )
+        await ticket_channel.send(content=user.mention, embed=embed, view=TicketControlView())
+        await interaction.response.send_message(f"تم فتح تذكرتك بنجاح: {ticket_channel.mention}", ephemeral=True)
+
+
+# ==================== 2. البوت الرئيسي وخادم الاستضافة (المنفذ 8081) ====================
+class SuperBot(commands.Bot):
+    def __init__(self):
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            owner_id=OWNER_ID,
+            application_id=BOT_APP_ID,
+            help_command=None,
+        )
+        self.web_runner: web.AppRunner | None = None
+        self.http_session: aiohttp.ClientSession | None = None
+        self.ai_histories: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=8))
+        self.warnings_count: dict[tuple[int, int], int] = defaultdict(int)
+        self.mayo_reply_template = "هلا بيك {user}! نورت السيرفر بذكر مايو 🔥"
+        self.last_auto_reply: dict[tuple[int, int], float] = {}
+
+    async def start_keepalive_server(self):
+        app = web.Application()
+
+        async def health_check(request: web.Request) -> web.Response:
+            status_text = "online" if self.is_ready() else "starting"
+            return web.Response(text=f"Bot status: {status_text}\n", status=200)
+
+        app.router.add_get("/", health_check)
+        app.router.add_get("/health", health_check)
+
+        self.web_runner = web.AppRunner(app)
+        await self.web_runner.setup()
+
+        # الخادم الأساسي مضبوط على 8081، وإذا كان مشغول يجرب منافذ بديلة تلقائياً
+        preferred_port = DEFAULT_WEB_PORT
+        candidate_ports = [preferred_port, 8080, 8082, 8090, 0]
+
+        for port in candidate_ports:
+            try:
+                site = web.TCPSite(self.web_runner, host="0.0.0.0", port=port)
+                await site.start()
+                actual_port = (
+                    site._server.sockets[0].getsockname()[1]
+                    if site._server and site._server.sockets
+                    else port
+                )
+                print(f"خادم المراقبة شغال على المنفذ {actual_port}")
+                return
+            except OSError as exc:
+                if exc.errno == 98:
+                    print(f"المنفذ {port} مشغول، جاري تجربة منفذ بديل...")
+                    continue
+                raise
+
+        raise RuntimeError("تعذر تشغيل خادم المراقبة على أي منفذ متاح.")
+
+    async def setup_hook(self):
+        self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        await self.start_keepalive_server()
+
+        self.add_view(TicketPanelView())
+        self.add_view(TicketControlView())
+        self.tree.on_error = self.on_app_command_error
+
+        test_guild_id = os.getenv("TEST_GUILD_ID")
+        if test_guild_id:
+            guild = discord.Object(id=int(test_guild_id))
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            print(f"تمت مزامنة {len(synced)} أمر سلاش عربي على السيرفر {test_guild_id}")
+        else:
+            synced = await self.tree.sync()
+            print(f"تمت مزامنة {len(synced)} أمر سلاش عربي عالمياً")
+
+    async def close(self):
+        if self.http_session and not self.http_session.closed:
+            await self.http_session.close()
+        if self.web_runner:
+            await self.web_runner.cleanup()
+        await super().close()
+
+    async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        original_error = getattr(error, "original", error)
+        if isinstance(error, app_commands.MissingPermissions):
+            msg = "ما عندك الصلاحية المطلوبة لاستخدام هذا الأمر."
+        elif isinstance(error, app_commands.BotMissingPermissions):
+            msg = "ما عندي الصلاحية الكافية؛ راجع رتبتي وصلاحياتي."
+        elif isinstance(error, app_commands.CommandOnCooldown):
+            msg = f"انتظر `{original_error.retry_after:.1f}` ثانية قبل استخدام الأمر مرة ثانية."
+        elif isinstance(error, discord.Forbidden):
+            msg = "تم رفض التنفيذ بسبب ترتيب الرتب أو صلاحيات القناة."
+        else:
+            print(f"[AppCommandError] {original_error!r}")
+            msg = "صار خطأ غير متوقع أثناء تنفيذ الأمر."
+
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+    async def execute_ai_tool(self, tool_name: str, args: dict, message: discord.Message) -> str:
+        guild = message.guild
+        author = message.author
+        channel = message.channel
+
+        if tool_name == "get_server_info":
+            if not guild:
+                return "هذا الأمر يعمل داخل السيرفرات فقط."
+            return json.dumps({
+                "name": guild.name,
+                "id": guild.id,
+                "member_count": guild.member_count,
+                "roles_count": len(guild.roles),
+                "channels_count": len(guild.channels),
+            }, ensure_ascii=False)
+
+        if tool_name == "get_quran_ayah":
+            ref = str(args.get("reference", "2:255")).strip()
+            url = f"https://api.alquran.cloud/v1/ayah/{ref}/editions/quran-uthmani,ar.muyassar"
+            async with self.http_session.get(url) as resp:
+                if resp.status != 200:
+                    return f"لم يتم العثور على الآية للمرجع: {ref}"
+                data = await resp.json()
+            editions = data.get("data") or []
+            if not editions:
+                return "لا توجد بيانات للآية."
+            ar = editions[0]
+            muy = editions[1] if len(editions) > 1 else {}
+            surah = (ar.get("surah") or {}).get("name", "")
+            ayah_num = ar.get("numberInSurah", "")
+            return json.dumps({
+                "surah": surah,
+                "ayah_number": ayah_num,
+                "text": ar.get("text", ""),
+                "tafseer": muy.get("text", ""),
+            }, ensure_ascii=False)
+
+        if tool_name == "lock_or_unlock_channel":
+            if not guild or not isinstance(channel, discord.TextChannel):
+                return "لا يمكن قفل أو فتح هذه القناة."
+            action = str(args.get("action", "lock")).lower()
+            if not author.guild_permissions.manage_channels and author.id != OWNER_ID:
+                return "المستخدم لا يملك صلاحية إدارة القنوات."
+            if not guild.me.guild_permissions.manage_channels:
+                return "البوت لا يملك صلاحية إدارة القنوات."
+            overwrite = channel.overwrites_for(guild.default_role)
+            overwrite.send_messages = False if action == "lock" else None
+            await channel.set_permissions(guild.default_role, overwrite=overwrite)
+            return "تم قفل القناة بنجاح." if action == "lock" else "تم فتح القناة بنجاح."
+
+        if tool_name == "purge_messages":
+            if not guild or not isinstance(channel, discord.TextChannel):
+                return "لا يمكن مسح الرسائل هنا."
+            amount = int(args.get("amount", 5))
+            amount = max(1, min(amount, 50))
+            if not author.guild_permissions.manage_messages and author.id != OWNER_ID:
+                return "المستخدم لا يملك صلاحية مسح الرسائل."
+            if not guild.me.guild_permissions.manage_messages:
+                return "البوت لا يملك صلاحية مسح الرسائل."
+            deleted = await channel.purge(limit=amount)
+            return f"تم مسح {len(deleted)} رسالة."
+
+        if tool_name == "create_role":
+            if not guild:
+                return "يعمل داخل السيرفر فقط."
+            role_name = str(args.get("name", "")).strip()
+            if not role_name:
+                return "لم يتم تحديد اسم الرتبة."
+            if not author.guild_permissions.manage_roles and author.id != OWNER_ID:
+                return "المستخدم لا يملك صلاحية إدارة الرتب."
+            if not guild.me.guild_permissions.manage_roles:
+                return "البوت لا يملك صلاحية إدارة الرتب."
+            role = await guild.create_role(name=role_name[:100], reason=f"بواسطة {author}")
+            return f"تم إنشاء الرتبة {role.name} بنجاح."
+
+        return "أداة غير معروفة."
+
+    async def ask_smart_ai(
+        self,
+        user_id: int,
+        prompt: str,
+        message: discord.Message | None = None,
+        system_override: str | None = None,
+        use_history: bool = True,
+    ) -> str:
+        api_key = (os.getenv("AI_API_KEY") or DEFAULT_AI_KEY).strip()
+        api_url = (os.getenv("AI_API_URL") or DEFAULT_AI_URL).strip()
+        model = (os.getenv("AI_MODEL") or DEFAULT_AI_MODEL).strip()
+
+        if not api_key:
+            return "مفتاح الذكاء الاصطناعي (`AI_API_KEY`) غير موجود؛ أضفه في متغيرات البيئة بالاستضافة."
+
+        history = self.ai_histories[user_id]
+        if use_history:
+            history.append({"role": "user", "content": prompt})
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_server_info",
+                    "description": "الحصول على معلومات السيرفر الحالي مثل الاسم وعدد الأعضاء والرتب والقنوات.",
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_quran_ayah",
+                    "description": "جلب آية قرآنية وتفسيرها الميسر باستخدام صيغة سورة:آية مثل 2:255.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"reference": {"type": "string", "description": "مثال: 2:255"}},
+                        "required": ["reference"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "lock_or_unlock_channel",
+                    "description": "قفل أو فتح القناة النصية الحالية.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"action": {"type": "string", "enum": ["lock", "unlock"]}},
+                        "required": ["action"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "purge_messages",
+                    "description": "مسح عدد من الرسائل الأخيرة في القناة الحالية (1 إلى 50).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"amount": {"type": "integer", "description": "عدد الرسائل"}},
+                        "required": ["amount"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "create_role",
+                    "description": "إنشاء رتبة جديدة في السيرفر.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string", "description": "اسم الرتبة"}},
+                        "required": ["name"],
+                    },
+                },
+            },
+        ]
+
+        system_prompt = system_override or (
+            "أنت مساعد ذكي شامل في سيرفر دسكورد باسم مايو (MAYO). "
+            "رد بأسلوب ودود وواضح ومختصر وباللغة العربية. "
+            "إذا طلب المستخدم إجراءً مثل معلومات السيرفر أو آية قرآنية أو قفل/فتح قناة أو مسح رسائل أو إنشاء رتبة، استخدم الأداة المناسبة ثم أخبره بالنتيجة بوضوح."
+        )
+
+        convo_messages = list(history) if use_history else [{"role": "user", "content": prompt}]
+        messages_payload = [{"role": "system", "content": system_prompt}, *convo_messages]
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://discord.com",
+            "X-Title": "MAYO Discord Bot",
+        }
+
+        for _ in range(3):
+            payload = {"model": model, "messages": messages_payload, "tools": tools, "tool_choice": "auto"}
+            try:
+                async with self.http_session.post(api_url, headers=headers, json=payload) as resp:
+                    raw_body = await resp.text()
+                    if resp.status != 200 and "tools" in payload:
+                        fallback_payload = {"model": model, "messages": messages_payload}
+                        async with self.http_session.post(api_url, headers=headers, json=fallback_payload) as fb_resp:
+                            raw_body = await fb_resp.text()
+                            if fb_resp.status != 200:
+                                print(f"[AI API Error] status={fb_resp.status} url={api_url} model={model} body={raw_body[:400]}")
+                                return f"تعذر الاتصال بخدمة الذكاء الاصطناعي (`HTTP {fb_resp.status}`)."
+                            data = json.loads(raw_body)
+                    elif resp.status != 200:
+                        print(f"[AI API Error] status={resp.status} url={api_url} model={model} body={raw_body[:400]}")
+                        return f"تعذر الاتصال بخدمة الذكاء الاصطناعي (`HTTP {resp.status}`)."
+                    else:
+                        data = json.loads(raw_body)
+            except Exception as exc:
+                print(f"[AI Request Exception] {exc!r}")
+                return "صار خطأ بالشبكة أثناء الاتصال بخدمة الذكاء الاصطناعي."
+
+            choices = data.get("choices") or []
+            if not choices:
+                return "لم يصل رد من خدمة الذكاء الاصطناعي."
+
+            msg_obj = choices[0].get("message") or {}
+            tool_calls = msg_obj.get("tool_calls") or []
+
+            if tool_calls and message is not None:
+                messages_payload.append(msg_obj)
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    t_name = fn.get("name", "")
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    tool_result = await self.execute_ai_tool(t_name, parsed_args, message)
+                    messages_payload.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "content": tool_result,
+                    })
+                continue
+
+            reply = (msg_obj.get("content") or "").strip()
+            if reply:
+                if use_history:
+                    history.append({"role": "assistant", "content": reply[:1500]})
+                return reply[:1900]
+            return "رجع رد فارغ من الذكاء الاصطناعي."
+
+        return "تم تنفيذ الطلبات بنجاح."
+
+
+bot = SuperBot()
+
+
+@bot.event
+async def on_ready():
+    print(f"البوت متصل بنجاح: {bot.user} (ID: {bot.user.id})")
+
+
+# ==================== 3. الذكاء والترحيب التلقائي (مايو / MAYO / 𝑀𝐴𝑌𝑂) ====================
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+
+    content = message.content.strip()
+    mayo_hit = is_mayo_mention(content)
+    bot_mentioned = bool(bot.user and (bot.user.mentioned_in(message) or re.search(r"\bمايو\b", content)))
+
+    if mayo_hit or bot_mentioned or looks_like_question_or_command(content):
+        now = time.monotonic()
+        key = (message.channel.id, message.author.id)
+        last_t = bot.last_auto_reply.get(key, 0.0)
+        if now - last_t < 2.5 and not mayo_hit and not bot_mentioned:
+            await bot.process_commands(message)
+            return
+        bot.last_auto_reply[key] = now
+
+        async with message.channel.typing():
+            cleaned_prompt = content
+            if bot.user:
+                cleaned_prompt = cleaned_prompt.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
+
+            if mayo_hit and not cleaned_prompt.replace("مايو", "").replace("MAYO", "").replace("mayo", "").strip():
+                greeting = bot.mayo_reply_template.replace("{user}", message.author.mention)
+                ai_intro = await bot.ask_smart_ai(
+                    message.author.id,
+                    f"العضو {message.author.display_name} ناداك باسم مايو للترحيب. اكتب جملة ترحيب ودية قصيرة جداً واسأله كيف تقدر تساعده اليوم.",
+                    message=message,
+                )
+                await message.reply(f"{greeting}\n{ai_intro}"[:1950])
+            else:
+                ai_reply = await bot.ask_smart_ai(
+                    message.author.id,
+                    cleaned_prompt or content,
+                    message=message,
+                )
+                prefix = f"{bot.mayo_reply_template.replace('{user}', message.author.mention)}\n" if mayo_hit else ""
+                await message.reply(f"{prefix}{ai_reply}"[:1950])
+
+    await bot.process_commands(message)
+
+
+def can_moderate(interaction: discord.Interaction, target: discord.Member) -> tuple[bool, str]:
+    guild = interaction.guild
+    author = interaction.user
+    if target == author:
+        return False, "ما تگدر تطبق هذا الأمر على نفسك."
+    if target == guild.me:
+        return False, "ما أگدر أطبق هذا الأمر على نفسي."
+    if author != guild.owner and author.id != OWNER_ID and target.top_role >= author.top_role:
+        return False, "رتبة هذا العضو أعلى أو مساوية لرتبتك."
+    if target.top_role >= guild.me.top_role:
+        return False, "رتبة هذا العضو أعلى أو مساوية لأعلى رتبة عندي."
+    return True, ""
+
+
+def can_warn_member(interaction: discord.Interaction, target: discord.Member) -> tuple[bool, str]:
+    guild = interaction.guild
+    author = interaction.user
+    is_admin = author.guild_permissions.administrator or author == guild.owner or author.id == OWNER_ID
+    if not is_admin:
+        return False, "التحذير مسموح للأدمن فقط."
+    if target == author:
+        return False, "ما تگدر تحذر نفسك."
+    if target == guild.me:
+        return False, "ما أگدر أحذر نفسي."
+    if author != guild.owner and author.id != OWNER_ID and target.top_role >= author.top_role:
+        return False, "ما يتحذر لأن رتبته أعلى أو مساوية لرتبتك."
+    if target.top_role >= guild.me.top_role:
+        return False, "ما يتحذر لأن رتبته أعلى أو مساوية لأعلى رتبة عندي."
+    return True, ""
+
+
+# ==================== 4. أوامر السلاش العربية للإدارة والرتب ====================
+@bot.tree.command(name="بنج", description="فحص سرعة استجابة البوت داخل السيرفر")
+async def ping_cmd(interaction: discord.Interaction):
+    start = time.perf_counter()
+    await interaction.response.send_message("جاري قياس السرعة...")
+    end = time.perf_counter()
+    await interaction.edit_original_response(
+        content=f"⚡ **سرعة البوت:** `{round(bot.latency * 1000)}ms` | **زمن الاستجابة:** `{round((end - start) * 1000)}ms`"
+    )
+
+
+@bot.tree.command(name="مسح", description="مسح عدد محدد من الرسائل في القناة الحالية")
+@app_commands.describe(العدد="عدد الرسائل من 1 إلى 100")
+@app_commands.checks.has_permissions(manage_messages=True)
+@app_commands.checks.bot_has_permissions(manage_messages=True)
+async def clear_cmd(interaction: discord.Interaction, العدد: int = 10):
+    if العدد < 1 or العدد > 100:
+        await interaction.response.send_message("اكتب رقماً بين 1 و 100.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=العدد)
+    await interaction.followup.send(f"🧹 تم مسح **{len(deleted)}** رسالة.", ephemeral=True)
+
+
+@bot.tree.command(name="طرد", description="طرد عضو من السيرفر")
+@app_commands.describe(العضو="العضو المراد طرده", السبب="سبب الطرد")
+@app_commands.checks.has_permissions(kick_members=True)
+@app_commands.checks.bot_has_permissions(kick_members=True)
+async def kick_cmd(interaction: discord.Interaction, العضو: discord.Member, السبب: str = "لم يتم تحديد سبب"):
+    ok, err = can_moderate(interaction, العضو)
+    if not ok:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    await العضو.kick(reason=f"{السبب} | بواسطة {interaction.user}")
+    await interaction.response.send_message(f"👢 تم طرد {العضو.mention} | **السبب:** {السبب}")
+
+
+@bot.tree.command(name="حظر", description="حظر عضو من السيرفر")
+@app_commands.describe(العضو="العضو المراد حظره", السبب="سبب الحظر")
+@app_commands.checks.has_permissions(ban_members=True)
+@app_commands.checks.bot_has_permissions(ban_members=True)
+async def ban_cmd(interaction: discord.Interaction, العضو: discord.Member, السبب: str = "لم يتم تحديد سبب"):
+    ok, err = can_moderate(interaction, العضو)
+    if not ok:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    await العضو.ban(reason=f"{السبب} | بواسطة {interaction.user}", delete_message_days=0)
+    await interaction.response.send_message(f"🔨 تم حظر {العضو.mention} | **السبب:** {السبب}")
+
+
+@bot.tree.command(name="تحذير", description="إرسال تحذير رسمي لعضو (للأدمن فقط، ولا يتحذر الأعلى رتبة)")
+@app_commands.describe(العضو="العضو المراد تحذيره", السبب="سبب التحذير")
+@app_commands.checks.has_permissions(administrator=True)
+async def warn_cmd(interaction: discord.Interaction, العضو: discord.Member, السبب: str = "مخالفة قوانين السيرفر"):
+    ok, err = can_warn_member(interaction, العضو)
+    if not ok:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    key = (interaction.guild.id, العضو.id)
+    bot.warnings_count[key] += 1
+    total = bot.warnings_count[key]
+    embed = discord.Embed(
+        title="⚠️ تحذير إداري",
+        description=f"تم توجيه تحذير إلى {العضو.mention} بواسطة {interaction.user.mention}.",
+        color=discord.Color.orange(),
+    )
+    embed.add_field(name="السبب", value=السبب, inline=False)
+    embed.add_field(name="مجموع التحذيرات", value=f"`{total}`", inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="انشاء_رتبة", description="إنشاء رتبة جديدة في السيرفر")
+@app_commands.describe(الاسم="اسم الرتبة الجديدة")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.checks.bot_has_permissions(manage_roles=True)
+async def create_role_cmd(interaction: discord.Interaction, الاسم: str):
+    role = await interaction.guild.create_role(name=الاسم, reason=f"بواسطة {interaction.user}")
+    await interaction.response.send_message(f"✅ تم إنشاء الرتبة **{role.name}** بنجاح.")
+
+
+@bot.tree.command(name="رتبة", description="إضافة أو سحب رتبة من عضو")
+@app_commands.describe(العضو="العضو المستهدف", الرتبة="الرتبة المراد إضافتها أو سحبها")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.checks.bot_has_permissions(manage_roles=True)
+async def role_cmd(interaction: discord.Interaction, العضو: discord.Member, الرتبة: discord.Role):
+    if الرتبة >= interaction.guild.me.top_role:
+        await interaction.response.send_message("ما أگدر أتعامل ويا هاي الرتبة لأنها أعلى أو مساوية لرتبتي.", ephemeral=True)
+        return
+    if interaction.user != interaction.guild.owner and interaction.user.id != OWNER_ID and الرتبة >= interaction.user.top_role:
+        await interaction.response.send_message("ما تگدر تعطي أو تسحب رتبة أعلى أو مساوية لرتبتك.", ephemeral=True)
+        return
+
+    if الرتبة in العضو.roles:
+        await العضو.remove_roles(الرتبة, reason=f"إزالة بواسطة {interaction.user}")
+        await interaction.response.send_message(f"➖ تم سحب رتبة **{الرتبة.name}** من {العضو.mention}.")
+    else:
+        await العضو.add_roles(الرتبة, reason=f"إضافة بواسطة {interaction.user}")
+        await interaction.response.send_message(f"➕ تم إعطاء رتبة **{الرتبة.name}** إلى {العضو.mention}.")
+
+
+@bot.tree.command(name="قفل", description="قفل القناة الحالية أو المحددة عن الأعضاء")
+@app_commands.describe(القناة="القناة المراد قفلها")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.checks.bot_has_permissions(manage_channels=True)
+async def lock_cmd(interaction: discord.Interaction, القناة: discord.TextChannel = None):
+    target_ch = القناة or interaction.channel
+    overwrite = target_ch.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = False
+    await target_ch.set_permissions(interaction.guild.default_role, overwrite=overwrite)
+    await interaction.response.send_message(f"🔒 تم قفل القناة {target_ch.mention}.")
+
+
+@bot.tree.command(name="فتح", description="فتح القناة الحالية أو المحددة للأعضاء")
+@app_commands.describe(القناة="القناة المراد فتحها")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.checks.bot_has_permissions(manage_channels=True)
+async def unlock_cmd(interaction: discord.Interaction, القناة: discord.TextChannel = None):
+    target_ch = القناة or interaction.channel
+    overwrite = target_ch.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = None
+    await target_ch.set_permissions(interaction.guild.default_role, overwrite=overwrite)
+    await interaction.response.send_message(f"🔓 تم فتح القناة {target_ch.mention}.")
+
+
+@bot.tree.command(name="فك_قفل", description="فك القفل عن القناة الحالية أو المحددة وإرجاع الكتابة للأعضاء")
+@app_commands.describe(القناة="القناة المراد فك قفلها")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.checks.bot_has_permissions(manage_channels=True)
+async def unlock_channel_cmd(interaction: discord.Interaction, القناة: discord.TextChannel = None):
+    target_ch = القناة or interaction.channel
+    overwrite = target_ch.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = None
+    await target_ch.set_permissions(interaction.guild.default_role, overwrite=overwrite)
+    await interaction.response.send_message(f"🔓 تم فك القفل عن القناة {target_ch.mention} بنجاح.")
+
+
+@bot.tree.command(name="اخفاء", description="إخفاء قناة عن رتبة أو عضو معين")
+@app_commands.describe(المستهدف="الرتبة أو العضو المراد إخفاء القناة عنه", القناة="القناة المستهدفة")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.checks.bot_has_permissions(manage_channels=True)
+async def perm_hide_cmd(interaction: discord.Interaction, المستهدف: discord.Role | discord.Member, القناة: discord.TextChannel = None):
+    target_ch = القناة or interaction.channel
+    overwrite = target_ch.overwrites_for(المستهدف)
+    overwrite.view_channel = False
+    await target_ch.set_permissions(المستهدف, overwrite=overwrite)
+    await interaction.response.send_message(f"🙈 تم إخفاء قناة {target_ch.mention} عن {المستهدف.mention}.")
+
+
+@bot.tree.command(name="عضو", description="عرض معلومات العضو ورتبه")
+@app_commands.describe(العضو="اختر عضواً أو اتركه فارغاً لعرض معلوماتك")
+async def user_cmd(interaction: discord.Interaction, العضو: discord.Member = None):
+    target = العضو or interaction.user
+    roles = [r.mention for r in target.roles if r != interaction.guild.default_role]
+    embed = discord.Embed(title=f"معلومات العضو: {target}", color=discord.Color.blue())
+    if target.display_avatar:
+        embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="المعرف (ID)", value=f"`{target.id}`", inline=True)
+    embed.add_field(name="دخول الدسكورد", value=f"<t:{int(target.created_at.timestamp())}:R>", inline=True)
+    embed.add_field(name=f"الرتب ({len(roles)})", value=", ".join(roles[:10]) if roles else "لا توجد رتب", inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="سيرفر", description="عرض معلومات السيرفر وإحصائياته")
+async def server_cmd(interaction: discord.Interaction):
+    g = interaction.guild
+    embed = discord.Embed(title=f"معلومات السيرفر: {g.name}", color=discord.Color.blurple())
+    if g.icon:
+        embed.set_thumbnail(url=g.icon.url)
+    embed.add_field(name="المالك", value=g.owner.mention if g.owner else "غير معروف", inline=True)
+    embed.add_field(name="الأعضاء", value=f"`{g.member_count}`", inline=True)
+    embed.add_field(name="الرتب", value=f"`{len(g.roles)}`", inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="قواعد", description="عرض قواعد وقوانين السيرفر بشكل مرتب")
+@app_commands.describe(مخصص="اكتب قواعد مخصصة إذا حاب تعرض نص محدد")
+async def rules_cmd(interaction: discord.Interaction, مخصص: str = None):
+    default_rules = (
+        "1. احترام جميع الأعضاء والالتزام بالأدب العام.\n"
+        "2. يمنع السبام أو نشر الروابط الضارة أو الإعلانات بدون إذن.\n"
+        "3. استخدام كل قناة للموضوع المخصص لها.\n"
+        "4. الالتزام بتوجيهات الإدارة والمشرفين."
+    )
+    embed = discord.Embed(
+        title=f"📜 قواعد سيرفر {interaction.guild.name}",
+        description=مخصص.strip() if مخصص else default_rules,
+        color=discord.Color.gold(),
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="رد_مايو", description="تغيير رسالة الترحيب عند كتابة مايو أو MAYO")
+@app_commands.describe(الرسالة="اكتب الرسالة الجديدة (استخدم {user} لمنشن الشخص)")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def set_mayo_reply_cmd(interaction: discord.Interaction, الرسالة: str):
+    bot.mayo_reply_template = الرسالة
+    await interaction.response.send_message(f"✅ تم تحديث ترحيب مايو إلى:\n{الرسالة}", ephemeral=True)
+
+
+# ==================== 5. أوامر التذاكر ====================
+@bot.tree.command(name="تذاكر", description="إرسال لوحة فتح التذاكر التفاعلية")
+@app_commands.describe(العنوان="عنوان لوحة التذاكر")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.checks.bot_has_permissions(manage_channels=True)
+async def ticket_panel_cmd(interaction: discord.Interaction, العنوان: str = "مركز الدعم والتذاكر"):
+    embed = discord.Embed(
+        title=العنوان,
+        description="اضغط على زر **فتح تذكرة** بالأسفل للتواصل مع الإدارة في قناة خاصة.",
+        color=discord.Color.blurple(),
+    )
+    await interaction.channel.send(embed=embed, view=TicketPanelView())
+    await interaction.response.send_message("تم إرسال لوحة التذاكر بنجاح.", ephemeral=True)
+
+
+# ==================== 6. أوامر القرآن الكريم ====================
+@bot.tree.command(name="قران", description="جلب آية من القرآن الكريم مع التفسير الميسر")
+@app_commands.describe(المرجع="رقم الآية العام (255) أو السورة:الآية (مثل 2:255)")
+async def quran_cmd(interaction: discord.Interaction, المرجع: str):
+    await interaction.response.defer()
+    url = f"https://api.alquran.cloud/v1/ayah/{المرجع.strip()}/editions/quran-uthmani,ar.muyassar"
+    async with bot.http_session.get(url) as resp:
+        if resp.status != 200:
+            await interaction.followup.send("ما لگيت هاي الآية؛ تأكد من صيغة `سورة:آية` مثل `2:255`.")
+            return
+        data = await resp.json()
+
+    editions = data.get("data") or []
+    if not editions:
+        await interaction.followup.send("ماكو بيانات متوفرة.")
+        return
+
+    arabic_data = editions[0]
+    muyassar_data = editions[1] if len(editions) > 1 else {}
+    surah = arabic_data.get("surah") or {}
+
+    embed = discord.Embed(
+        title=f"📖 {surah.get('name', '')} — آية {arabic_data.get('numberInSurah', '')}",
+        description=f"**{arabic_data.get('text', '')}**",
+        color=discord.Color.dark_green(),
+    )
+    if muyassar_data.get("text"):
+        embed.add_field(name="التفسير الميسر", value=muyassar_data["text"][:1000], inline=False)
+    await interaction.followup.send(embed=embed)
+
+
+# ==================== 7. أوامر الذكاء الاصطناعي والترفيه ====================
+@bot.tree.command(name="ذكاء", description="اسأل الذكاء الاصطناعي داخل السيرفر")
+@app_commands.describe(السؤال="اكتب سؤالك أو طلبك باللغة العربية")
+@app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
+async def ai_cmd(interaction: discord.Interaction, السؤال: str):
+    await interaction.response.defer()
+    reply = await bot.ask_smart_ai(interaction.user.id, السؤال)
+    await interaction.followup.send(reply)
+
+
+@bot.tree.command(name="اسأل_مايو", description="اسأل مايو مباشرة واستلم رداً ذكياً سريعاً")
+@app_commands.describe(السؤال="اكتب سؤالك أو طلبك لمايو")
+@app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
+async def ask_mayo_cmd(interaction: discord.Interaction, السؤال: str):
+    await interaction.response.defer()
+    reply = await bot.ask_smart_ai(
+        interaction.user.id,
+        السؤال,
+        system_override="أنت مايو (MAYO)، مساعد ذكي ومفيد في الدسكورد. أجب بوضوح، ذكاء، وأسلوب ودود وباللغة العربية.",
+    )
+    embed = discord.Embed(
+        title="🤖 رد مايو",
+        description=reply[:1950],
+        color=discord.Color.teal(),
+    )
+    embed.set_footer(text=f"بناءً على طلب {interaction.user.display_name}")
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="معلومة", description="الحصول على معلومة عامة ممتعة أو معلومة في مجال تحدده")
+@app_commands.describe(الموضوع="اختياري: مثل الفضاء، التاريخ، البرمجة، العلوم")
+@app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
+async def info_fact_cmd(interaction: discord.Interaction, الموضوع: str = "معلومة عامة ممتعة"):
+    await interaction.response.defer()
+    fact = await bot.ask_smart_ai(
+        interaction.user.id,
+        f"أعطني معلومة واحدة صحيحة وممتعة ومختصرة عن: {الموضوع}",
+        system_override="أنت مزود معلومات دقيقة وممتعة باللغة العربية. اكتب المعلومة بوضوح واختصار.",
+        use_history=False,
+    )
+    embed = discord.Embed(
+        title=f"💡 معلومة ({الموضوع})",
+        description=fact[:1950],
+        color=discord.Color.yellow(),
+    )
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="نكتة", description="الحصول على نكتة أو طرفة خفيفة")
+@app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
+async def joke_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    joke = await bot.ask_smart_ai(
+        interaction.user.id,
+        "اكتب نكتة أو موقفاً طريفاً خفيفاً ومناسباً للجميع باللغة العربية بدون إساءة.",
+        system_override="أنت كاتب نكات خفيفة وممتعة ومحترمة باللغة العربية.",
+        use_history=False,
+    )
+    embed = discord.Embed(
+        title="😄 نكتة مايو",
+        description=joke[:1950],
+        color=discord.Color.fuchsia(),
+    )
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="مساعدة", description="عرض شرح كل الأوامر ووظيفتها والاختصارات والصيغ السريعة لها")
+async def help_cmd(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="📚 دليل أوامر مايو (MAYO) والاختصارات",
+        description="هنا شرح واضح لكل أمر، شنو وظيفته، والاختصارات أو الصيغ السريعة لاستخدامه:",
+        color=discord.Color.blurple(),
+    )
+
+    embed.add_field(
+        name="🤖 الذكاء والترحيب",
+        value=(
+            "• **`/اسأل_مايو`** — **شنو هو:** سؤال مايو مباشرة والحصول على رد ذكي. | **الاختصارات:** `/ذكاء` أو اكتب سؤالك بالشات أو اذكر `مايو` / `MAYO` / `𝑀𝐴𝑌𝑂`.\n"
+            "• **`/ذكاء`** — **شنو هو:** محادثة ذكية تحفظ سياق آخر رسائلك. | **الاختصارات:** `/اسأل_مايو` أو الشات المباشر.\n"
+            "• **`/رد_مايو`** — **شنو هو:** تخصيص رسالة الترحيب عند ذكر مايو. | **الاختصارات:** استخدم `{user}` داخل النص لمنشن العضو."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="🎉 الترفيه والمعرفة والقرآن",
+        value=(
+            "• **`/معلومة`** — **شنو هو:** يعطيك معلومة مفيدة أو بموضوع تحدده. | **الاختصارات:** `/نكتة` للترفيه، أو اكتب بالشات `اشرح ...`.\n"
+            "• **`/نكتة`** — **شنو هو:** يعطيك نكتة خفيفة ومضحكة. | **الاختصارات:** `/معلومة` أو اطلب نكتة بالشات.\n"
+            "• **`/قران`** — **شنو هو:** يجلب آية مع التفسير الميسر. | **الاختصارات:** صيغة `2:255` أو رقم الآية العام، أو اكتب `قران 2:255` بالشات."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="🛡️ الإدارة والقنوات والرتب",
+        value=(
+            "• **`/قفل`** — **شنو هو:** يقفل القناة عن الكتابة. | **الاختصارات:** `/فتح` أو `/فك_قفل` لإرجاع الفتح، أو اكتب `اقفل` بالشات.\n"
+            "• **`/فتح`** و **`/فك_قفل`** — **شنو هو:** يفتح القناة المقفلة للأعضاء. | **الاختصارات:** كلاهما يفتح القناة (`فك_قفل` = `/فتح`).\n"
+            "• **`/تحذير`** — **شنو هو:** تحذير رسمي للأدمن فقط ولا يتحذر من رتبته أعلى أو مساوية. | **الاختصارات:** `/طرد` أو `/حظر` للمخالفات الكبيرة.\n"
+            "• **`/طرد`** و **`/حظر`** و **`/مسح`** — **شنو هو:** طرد عضو، حظر عضو، أو مسح رسائل (1–100). | **الاختصارات:** `/مسح 10` لمسح 10 رسائل.\n"
+            "• **`/انشاء_رتبة`** و **`/رتبة`** و **`/اخفاء`** — **شنو هو:** إنشاء رتبة، إعطاء/سحب رتبة، أو إخفاء قناة. | **الاختصارات:** `/رتبة` يضيف إذا ما موجودة ويسحب إذا موجودة."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="📌 معلومات السيرفر والتذاكر والاتصال",
+        value=(
+            "• **`/قواعد`** — **شنو هو:** يعرض قوانين السيرفر أو نص قواعد مخصص. | **الاختصارات:** `/سيرفر` لمعلومات السيرفر العامة.\n"
+            "• **`/سيرفر`** و **`/عضو`** — **شنو هو:** عرض إحصائيات السيرفر أو معلومات عضو ورتبه. | **الاختصارات:** `/عضو` بدون اختيار يعرض معلوماتك.\n"
+            "• **`/تذاكر`** — **شنو هو:** ينشر لوحة أزرار فتح وإغلاق التذاكر. | **الاختصارات:** زر `🎫 فتح تذكرة` وزر `🔒 إغلاق التذكرة`.\n"
+            "• **`/بنج`** — **شنو هو:** يفحص سرعة استجابة البوت واتصاله. | **الاختصارات:** أسرع أمر لاختبار جاهزية البوت."
+        ),
+        inline=False,
+    )
+
+    embed.set_footer(text="خادم المراقبة على المنفذ 8081 • اكتب /مساعدة بأي وقت لعرض هذا الدليل")
+    await interaction.response.send_message(embed=embed)
+
+
+# ==================== 8. تشغيل البوت ====================
+async def main():
+    token = (os.getenv("DISCORD_TOKEN") or DEFAULT_BOT_TOKEN).strip()
+    async with bot:
+        await bot.start(token)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
